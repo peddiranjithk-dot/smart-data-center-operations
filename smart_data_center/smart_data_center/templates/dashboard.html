@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Data Center Operations</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8;
+          --ok:#22c55e; --warn:#f59e0b; --crit:#ef4444; --accent:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, Segoe UI, Roboto, sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { padding:16px 24px; border-bottom:1px solid #334155;
+           display:flex; justify-content:space-between; align-items:center; }
+  h1 { font-size:20px; margin:0; }
+  main { padding:20px 24px; max-width:1200px; margin:auto; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .kpi, .rack, .panel { background:var(--card); border-radius:10px; padding:14px; }
+  .kpi .v { font-size:26px; font-weight:600; }
+  .kpi .l { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  h2 { font-size:15px; color:var(--muted); margin:24px 0 10px; text-transform:uppercase; letter-spacing:.05em; }
+  .racks { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; }
+  .rack { cursor:pointer; border:2px solid transparent; }
+  .rack.sel { border-color:var(--accent); }
+  .rack .name { font-weight:600; display:flex; justify-content:space-between; }
+  .rack .loc { color:var(--muted); font-size:12px; margin-bottom:8px; }
+  .rack .row { display:flex; justify-content:space-between; font-size:13px; padding:2px 0; }
+  .rack .rec { margin-top:8px; font-size:12px; color:var(--muted); }
+  .dot { width:10px; height:10px; border-radius:50%; display:inline-block; }
+  .ok { background:var(--ok); } .warning { background:var(--warn); } .critical { background:var(--crit); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid #334155; }
+  button { background:#334155; color:var(--text); border:0; border-radius:6px; padding:4px 10px; cursor:pointer; }
+  button:hover { background:#475569; }
+  .tag { padding:2px 8px; border-radius:99px; font-size:11px; color:#0f172a; }
+  .tag.warning { background:var(--warn); } .tag.critical { background:var(--crit); }
+  canvas { width:100%; height:220px; display:block; }
+  #status { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Smart Data Center Operations</h1>
+  <div id="status">Connecting...</div>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <h2>Racks (click one to chart it)</h2>
+  <section class="racks" id="racks"></section>
+
+  <h2 id="chartTitle">Temperature history</h2>
+  <section class="panel"><canvas id="chart" width="1100" height="220"></canvas></section>
+
+  <h2>Active alerts</h2>
+  <section class="panel">
+    <table>
+      <thead><tr><th>Time</th><th>Rack</th><th>Severity</th><th>Message</th><th></th></tr></thead>
+      <tbody id="alerts"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+let selected = null;
+
+const fmt = (v, d = 1, u = "") => (v === null || v === undefined) ? "-" : Number(v).toFixed(d) + u;
+
+function rackStatus(r) {
+  if (r.temperature >= 32) return "critical";
+  if (r.temperature >= 27) return "warning";
+  return "ok";
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  return res.json();
+}
+
+function renderKpis(s) {
+  const items = [
+    ["Total IT power", fmt(s.total_it_kw, 1, " kW")],
+    ["Cooling power", fmt(s.total_cooling_kw, 1, " kW")],
+    ["Facility PUE", fmt(s.pue, 2)],
+    ["Avg temperature", fmt(s.avg_temp, 1, " °C")],
+    ["Hottest rack", fmt(s.max_temp, 1, " °C")],
+    ["Open alerts", s.open_alerts],
+  ];
+  document.getElementById("kpis").innerHTML = items
+    .map(([l, v]) => `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`)
+    .join("");
+}
+
+function renderRacks(racks) {
+  if (selected === null && racks.length) selected = racks[0].rack_id;
+  document.getElementById("racks").innerHTML = racks.map(r => `
+    <div class="rack ${r.rack_id === selected ? "sel" : ""}" onclick="selectRack(${r.rack_id})">
+      <div class="name">${r.name}<span class="dot ${rackStatus(r)}"></span></div>
+      <div class="loc">${r.location}</div>
+      <div class="row"><span>Temperature</span><b>${fmt(r.temperature, 1, " °C")}</b></div>
+      <div class="row"><span>Forecast (+5)</span><b>${fmt(r.forecast_temp, 1, " °C")}</b></div>
+      <div class="row"><span>Humidity</span><b>${fmt(r.humidity, 0, " %")}</b></div>
+      <div class="row"><span>CPU load</span><b>${fmt(r.cpu_load, 0, " %")}</b></div>
+      <div class="row"><span>IT power</span><b>${fmt(r.it_power_kw, 2, " kW")}</b></div>
+      <div class="row"><span>PUE</span><b>${fmt(r.pue, 2)}</b></div>
+      <div class="rec">${r.recommendation}</div>
+    </div>`).join("");
+}
+
+function renderAlerts(alerts) {
+  const body = document.getElementById("alerts");
+  if (!alerts.length) {
+    body.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">No active alerts</td></tr>`;
+    return;
+  }
+  body.innerHTML = alerts.map(a => `
+    <tr><td>${a.ts}</td><td>${a.rack}</td>
+    <td><span class="tag ${a.severity}">${a.severity}</span></td>
+    <td>${a.message}</td>
+    <td><button onclick="resolveAlert(${a.id})">Resolve</button></td></tr>`).join("");
+}
+
+function drawChart(history, name) {
+  const c = document.getElementById("chart");
+  const ctx = c.getContext("2d");
+  const W = c.width, H = c.height, pad = 34;
+  ctx.clearRect(0, 0, W, H);
+  document.getElementById("chartTitle").textContent = `Temperature history - ${name}`;
+  if (history.length < 2) return;
+
+  const temps = history.map(h => h.temperature);
+  const lo = Math.min(...temps, 20) - 1, hi = Math.max(...temps, 34) + 1;
+  const x = i => pad + (i / (temps.length - 1)) * (W - pad * 2);
+  const y = t => H - pad - ((t - lo) / (hi - lo)) * (H - pad * 2);
+
+  ctx.font = "11px system-ui"; ctx.fillStyle = "#94a3b8"; ctx.strokeStyle = "#334155";
+  for (let t = Math.ceil(lo / 5) * 5; t <= hi; t += 5) {
+    ctx.beginPath(); ctx.moveTo(pad, y(t)); ctx.lineTo(W - pad, y(t)); ctx.stroke();
+    ctx.fillText(t + "°", 4, y(t) + 4);
+  }
+  // threshold lines
+  [[27, "#f59e0b"], [32, "#ef4444"]].forEach(([t, col]) => {
+    ctx.strokeStyle = col; ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(pad, y(t)); ctx.lineTo(W - pad, y(t)); ctx.stroke();
+  });
+  ctx.setLineDash([]);
+  ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2; ctx.beginPath();
+  temps.forEach((t, i) => i ? ctx.lineTo(x(i), y(t)) : ctx.moveTo(x(i), y(t)));
+  ctx.stroke(); ctx.lineWidth = 1;
+}
+
+async function selectRack(id) { selected = id; await refresh(false); }
+
+async function resolveAlert(id) {
+  await api(`/api/alerts/${id}/resolve`, { method: "POST" });
+  refresh(false);
+}
+
+async function refresh(doTick = true) {
+  try {
+    if (doTick) await api("/api/tick", { method: "POST" });
+    const [summary, racks, alerts] = await Promise.all([
+      api("/api/summary"), api("/api/racks"), api("/api/alerts"),
+    ]);
+    renderKpis(summary); renderRacks(racks); renderAlerts(alerts);
+    const r = racks.find(x => x.rack_id === selected);
+    if (r) drawChart(await api(`/api/history/${selected}?limit=60`), r.name);
+    document.getElementById("status").textContent = "Live - updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById("status").textContent = "Connection error";
+  }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
